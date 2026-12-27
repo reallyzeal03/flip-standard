@@ -729,7 +729,7 @@
               ここに画像をドラッグ＆ドロップ
             </p>
             <p class="text-xs text-blue-600 mt-1">
-              またはクリックしてファイルを選択（複数可）
+              またはクリックしてファイルを選択（複数可）<br />コピーした画像は Ctrl＋V で貼り付け
             </p>
             <input
               type="file"
@@ -1369,6 +1369,29 @@
       });
       fileInput.addEventListener("change", (e) => {
         if (e.target.files.length > 0) handleFiles(e.target.files);
+      });
+
+      // クリップボードの画像を Ctrl+V で読み込む（ページ内のどこにいてもOK）
+      document.addEventListener("paste", (e) => {
+        const items = Array.from(e.clipboardData?.items || []);
+        const images = items
+          .filter((it) => it.kind === "file" && it.type.startsWith("image/"))
+          .map((it) => it.getAsFile())
+          .filter(Boolean);
+        if (images.length === 0) return;
+        e.preventDefault();
+        const d = new Date();
+        const p = (n) => String(n).padStart(2, "0");
+        const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+        handleFiles(
+          images.map((f, i) => {
+            const ext = f.type.split("/")[1] || "png";
+            const suffix = images.length > 1 ? `_${i + 1}` : "";
+            return new File([f], `paste_${stamp}${suffix}.${ext}`, {
+              type: f.type,
+            });
+          }),
+        );
       });
 
       function handleFiles(files) {
