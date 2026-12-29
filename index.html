@@ -1098,6 +1098,17 @@
                 </div>
               </div>
             </div>
+            <!-- トーンカーブ -->
+            <div id="curve-panel" class="space-y-2 bg-slate-50 p-4 rounded-xl border border-slate-200">
+              <h3 class="text-xs font-bold text-slate-800 border-b border-slate-200 pb-1">トーンカーブ</h3>
+              <div class="flex gap-1 text-[11px] font-semibold"><button type="button" data-cvt="l" class="flex-1 border border-slate-300 rounded-md py-1">輝度</button><button type="button" data-cvt="s" class="flex-1 border border-slate-300 rounded-md py-1">彩度(輝度)</button><button type="button" data-cvt="h" class="flex-1 border border-slate-300 rounded-md py-1">彩度(色相)</button></div>
+              <div class="flex gap-1 text-[11px] font-semibold"><button type="button" data-cvc="m" class="flex-1 border border-slate-300 rounded-md py-1">マスター</button><button type="button" data-cvc="r" class="flex-1 border border-slate-300 rounded-md py-1">R</button><button type="button" data-cvc="g" class="flex-1 border border-slate-300 rounded-md py-1">G</button><button type="button" data-cvc="b" class="flex-1 border border-slate-300 rounded-md py-1">B</button></div>
+              <canvas id="curve-canvas" class="w-full rounded-lg cursor-crosshair" style="touch-action: none"></canvas>
+              <div class="flex justify-between items-center text-[10px] text-slate-500">
+                <span>クリックで点を追加／ダブルクリックで削除</span>
+                <button type="button" id="curve-reset" class="text-blue-600 underline">このカーブを戻す</button>
+              </div>
+            </div>
             <div class="pt-2">
               <button
                 id="btn-download-all"
@@ -1644,6 +1655,7 @@
       }
 
       function updateUIForSelection() {
+        drawCurve();
         if (selectedImageIds.length === 0) {
           settingsTitle.textContent = "一括編集設定";
           targetModeBadge.textContent = "全体に適用";
@@ -2399,6 +2411,8 @@
             cfg.adjustments,
             isFullResolution,
           );
+
+        applyCurves(sCtx, srcW, srcH, cfg.curves);
 
         const outerSz = cfg.borderEnabled
           ? Math.round(cfg.outerSize * (renderSize / PREVIEW_SIZE))
@@ -3473,7 +3487,216 @@
         ctx.rect(x + size, y + size, w - size * 2, h - size * 2);
         ctx.fill("evenodd");
       }
-    </script>
+          // ===== トーンカーブ =====
+      // キー: l=輝度 s=彩度(輝度基準) h=彩度(色相基準) + _m/_r/_g/_b
+      let cvType = "l", cvCh = "m", cvDrag = null;
+      const cvCanvas = document.getElementById("curve-canvas");
+      const cvDefault = (t) => (t === "h" ? [] : [[0, 0], [1, 1]]);
+      const cvConfig = () =>
+        (uploadedFiles.find((i) => i.id === selectedImageIds[0]) || {}).config ||
+        globalSettings;
+      const cvPoints = () =>
+        (cvConfig().curves || {})[cvType + "_" + cvCh] || cvDefault(cvType);
+
+      // 単調3次補間（行き過ぎのない滑らかな曲線）
+      function curveLut(points, cyclic, n = 361) {
+        let p = points;
+        if (cyclic)
+          p = p.length
+            ? [-1, 0, 1].flatMap((o) => p.map(([x, y]) => [x + o, y]))
+            : [[0, 0.5]];
+        const d = p.slice(1).map((q, i) => (q[1] - p[i][1]) / (q[0] - p[i][0] || 1e-6));
+        const m = p.map((_, i) => {
+          const a = d[i - 1] ?? d[i] ?? 0, b = d[i] ?? a;
+          return a * b <= 0 ? 0 : (2 * a * b) / (a + b);
+        });
+        const lut = new Float32Array(n);
+        let k = 0;
+        for (let i = 0; i < n; i++) {
+          const x = i / (n - 1);
+          while (k < p.length - 2 && x > p[k + 1][0]) k++;
+          let y;
+          if (x <= p[0][0]) y = p[0][1];
+          else if (x >= p[p.length - 1][0]) y = p[p.length - 1][1];
+          else {
+            const h = p[k + 1][0] - p[k][0], t = (x - p[k][0]) / h;
+            const t2 = t * t, t3 = t2 * t;
+            y = (2 * t3 - 3 * t2 + 1) * p[k][1] + (t3 - 2 * t2 + t) * h * m[k] +
+              (-2 * t3 + 3 * t2) * p[k + 1][1] + (t3 - t2) * h * m[k + 1];
+          }
+          lut[i] = Math.min(1, Math.max(0, y));
+        }
+        return lut;
+      }
+
+      function applyCurves(ctx, w, h, curves) {
+        if (!curves || !Object.keys(curves).length) return;
+        const chs = ["m", "r", "g", "b"];
+        const tone = chs.map((c) => curveLut(curves["l_" + c] || cvDefault("l"), false));
+        // 彩度の倍率。輝度基準は斜線との差、色相基準は中央線との比
+        const sl = chs.map((c) =>
+          curves["s_" + c]
+            ? curveLut(curves["s_" + c], false).map((y, i) => Math.max(0, 1 + (y - i / 360) * 4))
+            : null);
+        const hu = chs.map((c) =>
+          curves["h_" + c] ? curveLut(curves["h_" + c], true).map((y) => y * 2) : null);
+        const useSat = sl.some(Boolean) || hu.some(Boolean);
+        const img = ctx.getImageData(0, 0, w, h), d = img.data;
+        const toneLut = [0, 1, 2].map((c) => {
+          const t = new Float32Array(256);
+          for (let v = 0; v < 256; v++)
+            t[v] = 255 * tone[0][Math.round(tone[c + 1][Math.round((v * 360) / 255)] * 360)];
+          return t;
+        });
+        for (let i = 0; i < d.length; i += 4) {
+          const r = toneLut[0][d[i]], g = toneLut[1][d[i + 1]], b = toneLut[2][d[i + 2]];
+          if (!useSat) {
+            d[i] = r; d[i + 1] = g; d[i + 2] = b;
+            continue;
+          }
+          const Y = 0.299 * r + 0.587 * g + 0.114 * b;
+          const li = Math.round((Y * 360) / 255);
+          const max = Math.max(r, g, b), c = max - Math.min(r, g, b);
+          let hue = 0;
+          if (c) {
+            hue = max === r ? (g - b) / c : max === g ? (b - r) / c + 2 : (r - g) / c + 4;
+            if (hue < 0) hue += 6;
+          }
+          const hi = Math.round(hue * 60);
+          const gain = (n) => (sl[n] ? sl[n][li] : 1) * (hu[n] ? hu[n][hi] : 1);
+          const gm = gain(0);
+          d[i] = Y + (r - Y) * gm * gain(1);
+          d[i + 1] = Y + (g - Y) * gm * gain(2);
+          d[i + 2] = Y + (b - Y) * gm * gain(3);
+        }
+        ctx.putImageData(img, 0, 0);
+      }
+
+      function drawCurve() {
+        const W = 256, H = cvType === "h" ? 140 : 256;
+        cvCanvas.width = W;
+        cvCanvas.height = H;
+        const c = cvCanvas.getContext("2d");
+        c.fillStyle = "#1e293b";
+        c.fillRect(0, 0, W, H);
+        const grad = c.createLinearGradient(0, 0, W, 0);
+        if (cvType === "h")
+          for (let i = 0; i <= 6; i++) grad.addColorStop(i / 6, `hsl(${i * 60},90%,55%)`);
+        else {
+          grad.addColorStop(0, "#000");
+          grad.addColorStop(1, "#fff");
+        }
+        c.fillStyle = grad;
+        c.fillRect(0, H - 10, W, 10);
+        c.strokeStyle = "#475569";
+        c.beginPath();
+        for (let i = 1; i < 4; i++) {
+          c.moveTo((W * i) / 4, 0); c.lineTo((W * i) / 4, H);
+          c.moveTo(0, (H * i) / 4); c.lineTo(W, (H * i) / 4);
+        }
+        c.stroke();
+        c.setLineDash([4, 4]);
+        c.strokeStyle = "#94a3b8";
+        c.beginPath();
+        c.moveTo(0, cvType === "h" ? H / 2 : H);
+        c.lineTo(W, cvType === "h" ? H / 2 : 0);
+        c.stroke();
+        c.setLineDash([]);
+        const color = { m: "#fff", r: "#f87171", g: "#4ade80", b: "#60a5fa" }[cvCh];
+        const lut = curveLut(cvPoints(), cvType === "h");
+        c.strokeStyle = color;
+        c.lineWidth = 2;
+        c.beginPath();
+        lut.forEach((y, i) => c.lineTo((i / 360) * W, (1 - y) * H));
+        c.stroke();
+        c.fillStyle = color;
+        cvPoints().forEach(([x, y]) => {
+          c.beginPath();
+          c.arc(x * W, (1 - y) * H, 5, 0, 7);
+          c.fill();
+        });
+        document.querySelectorAll("[data-cvt],[data-cvc]").forEach((b) => {
+          const on = b.dataset.cvt === cvType || b.dataset.cvc === cvCh;
+          b.style.background = on ? "#2563eb" : "#fff";
+          b.style.color = on ? "#fff" : "#334155";
+        });
+      }
+
+      // points=null で初期状態に戻す。対象は他の設定と同じ（未選択なら全体）
+      function setCurve(key, points, immediate) {
+        const put = (cfg) => {
+          const next = { ...(cfg.curves || {}) };
+          if (points && JSON.stringify(points) !== JSON.stringify(cvDefault(key[0])))
+            next[key] = points.map((q) => [...q]);
+          else delete next[key];
+          cfg.curves = next;
+        };
+        if (!selectedImageIds.length) put(globalSettings);
+        uploadedFiles.forEach((i) => {
+          if (!selectedImageIds.length || selectedImageIds.includes(i.id)) put(i.config);
+        });
+        drawCurve();
+        handleSettingChange(immediate);
+      }
+
+      const cvPos = (e) => {
+        const r = cvCanvas.getBoundingClientRect();
+        const f = (v) => Math.min(1, Math.max(0, v));
+        return [f((e.clientX - r.left) / r.width), f(1 - (e.clientY - r.top) / r.height)];
+      };
+      const cvNear = (pts, [x, y]) =>
+        pts.findIndex((q) => Math.hypot(q[0] - x, q[1] - y) < 0.06);
+      cvCanvas.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        const pos = cvPos(e), pts = cvPoints().map((q) => [...q]);
+        let i = cvNear(pts, pos);
+        if (i < 0) {
+          pts.push(pos);
+          pts.sort((a, b) => a[0] - b[0]);
+          i = pts.indexOf(pos);
+        }
+        cvDrag = { pts, i, key: cvType + "_" + cvCh };
+        cvCanvas.setPointerCapture(e.pointerId);
+        setCurve(cvDrag.key, pts, false);
+      });
+      cvCanvas.addEventListener("pointermove", (e) => {
+        if (!cvDrag) return;
+        const { pts, i, key } = cvDrag;
+        const [x, y] = cvPos(e);
+        const lo = i > 0 ? pts[i - 1][0] + 0.01 : 0;
+        const hi = i < pts.length - 1 ? pts[i + 1][0] - 0.01 : 1;
+        pts[i] = [Math.min(hi, Math.max(lo, x)), y];
+        setCurve(key, pts, false);
+      });
+      ["pointerup", "pointercancel"].forEach((n) =>
+        cvCanvas.addEventListener(n, () => {
+          if (cvDrag) handleSettingChange(true);
+          cvDrag = null;
+        }));
+      function cvRemove(e) {
+        e.preventDefault();
+        const pts = cvPoints().map((q) => [...q]);
+        const i = cvNear(pts, cvPos(e));
+        if (i < 0 || (cvType !== "h" && pts.length <= 2)) return;
+        pts.splice(i, 1);
+        setCurve(cvType + "_" + cvCh, pts, true);
+      }
+      cvCanvas.addEventListener("dblclick", cvRemove);
+      cvCanvas.addEventListener("contextmenu", cvRemove);
+      document.getElementById("curve-panel").addEventListener("click", (e) => {
+        e.stopPropagation();
+        const { cvt, cvc } = e.target.dataset;
+        if (cvt) cvType = cvt;
+        if (cvc) cvCh = cvc;
+        if (e.target.id === "curve-reset") setCurve(cvType + "_" + cvCh, null, true);
+        else drawCurve();
+      });
+      document.getElementById("btn-reset-adjustments").addEventListener("click", () => {
+        ["l", "s", "h"].forEach((t) =>
+          ["m", "r", "g", "b"].forEach((c) => setCurve(t + "_" + c, null, true)));
+      });
+      drawCurve();
+</script>
     <script>
       // ===== 使い方ガイド =====
       // 画像は埋め込み済み(WebP)。外部ファイルにしたい場合は、下の配列を
